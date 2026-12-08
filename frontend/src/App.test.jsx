@@ -1,0 +1,121 @@
+import { render, screen } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('@livekit/components-react', async () => {
+  const { createElement } = await import('react')
+  return {
+    LiveKitRoom: ({ children, serverUrl, token, audio, video, onDisconnected }) =>
+      createElement(
+        'div',
+        {
+          'data-testid': 'livekit-room',
+          'data-server-url': serverUrl,
+          'data-token': token,
+          'data-audio': String(audio),
+          'data-video': String(video),
+        },
+        createElement('button', { onClick: onDisconnected }, 'simulate disconnect'),
+        children,
+      ),
+    RoomAudioRenderer: () => createElement('div', { 'data-testid': 'audio-renderer' }),
+  }
+})
+
+import App from './App.jsx'
+
+const SESSION = {
+  serverUrl: 'wss://test.livekit.cloud',
+  participantIdentity: 'user-1',
+  roomName: 'voice-room-1',
+  participantToken: 'fake-jwt',
+}
+
+const jsonResponse = (body, ok = true) => ({ ok, json: async () => body })
+
+const startButton = () => screen.getByRole('button', { name: /start voice session/i })
+
+describe('App', () => {
+  let fetchMock
+
+  beforeEach(() => {
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('shows the title and a start button before any session', () => {
+    render(<App />)
+    expect(screen.getByRole('heading', { name: 'AI Voice Agent' })).toBeInTheDocument()
+    expect(startButton()).toBeEnabled()
+    expect(screen.queryByTestId('livekit-room')).not.toBeInTheDocument()
+  })
+
+  it('requests a token from the backend with a POST', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(SESSION))
+    render(<App />)
+    await userEvent.setup().click(startButton())
+    await screen.findByTestId('livekit-room')
+    expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:8000/api/token', {
+      method: 'POST',
+    })
+  })
+
+  it('disables the button and shows Connecting while the token request is pending', async () => {
+    let resolveFetch
+    fetchMock.mockReturnValue(new Promise((resolve) => { resolveFetch = resolve }))
+    render(<App />)
+    await userEvent.setup().click(startButton())
+    expect(screen.getByRole('button', { name: 'Connecting...' })).toBeDisabled()
+    resolveFetch(jsonResponse(SESSION))
+    expect(await screen.findByTestId('livekit-room')).toBeInTheDocument()
+  })
+
+  it('joins the room with the returned token, microphone on and video off', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(SESSION))
+    render(<App />)
+    await userEvent.setup().click(startButton())
+
+    const room = await screen.findByTestId('livekit-room')
+    expect(room).toHaveAttribute('data-server-url', SESSION.serverUrl)
+    expect(room).toHaveAttribute('data-token', SESSION.participantToken)
+    expect(room).toHaveAttribute('data-audio', 'true')
+    expect(room).toHaveAttribute('data-video', 'false')
+    expect(screen.getByTestId('audio-renderer')).toBeInTheDocument()
+    expect(screen.getByText(/connected! your microphone is ready/i)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /start voice session/i })).not.toBeInTheDocument()
+  })
+
+  it('shows an error and stays on the start screen when the backend returns an error', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ detail: 'nope' }, false))
+    render(<App />)
+    await userEvent.setup().click(startButton())
+
+    expect(await screen.findByText('Could not generate LiveKit token')).toBeInTheDocument()
+    expect(startButton()).toBeEnabled()
+    expect(screen.queryByTestId('livekit-room')).not.toBeInTheDocument()
+  })
+
+  it('shows the network error message when the backend is unreachable', async () => {
+    fetchMock.mockRejectedValue(new Error('Failed to fetch'))
+    render(<App />)
+    await userEvent.setup().click(startButton())
+
+    expect(await screen.findByText('Failed to fetch')).toBeInTheDocument()
+    expect(startButton()).toBeEnabled()
+  })
+
+  it('returns to the start screen when the room disconnects', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(SESSION))
+    const user = userEvent.setup()
+    render(<App />)
+    await user.click(startButton())
+    await user.click(await screen.findByRole('button', { name: 'simulate disconnect' }))
+
+    expect(startButton()).toBeEnabled()
+    expect(screen.queryByTestId('livekit-room')).not.toBeInTheDocument()
+  })
+})
