@@ -182,3 +182,32 @@
     border-right-color: var(--border);
   }
 }
+
+
+.transcript {
+  margin: 30px auto;
+  padding: 20px;
+  max-width: 600px;
+  text-align: left;
+  border: 1px solid #ddd;
+  border-radius: 12px;
+}
+
+.transcript-message {
+  padding: 12px;
+  margin: 12px 0;
+  border-radius: 10px;
+}
+
+.transcript-message p {
+  margin-bottom: 0;
+}
+
+.user-message {
+  background-color: #e8f0ff;
+}
+
+.agent-message {
+  background-color: #e8f7ed;
+}
+

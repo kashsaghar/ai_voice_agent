@@ -21,8 +21,7 @@ def test_prewarm_loads_silero_vad_once_into_process_userdata():
         agent.prewarm(proc)
     load.assert_called_once()
     assert proc.userdata["vad"] == "fake-vad"
-
-
+    
 def test_build_session_wires_deepgram_gemini_and_vad():
     with (
         patch.object(agent, "AgentSession") as session_cls,
@@ -33,12 +32,14 @@ def test_build_session_wires_deepgram_gemini_and_vad():
 
     dg.STT.assert_called_once_with(model="nova-3", language="en")
     dg.TTS.assert_called_once_with(model="aura-2-thalia-en")
-    goog.LLM.assert_called_once_with(model=agent.GEMINI_MODEL)
-    session_cls.assert_called_once_with(
-     
-        stt=dg.STT.return_value,
-        llm=goog.LLM.return_value,
-        tts=dg.TTS.return_value,
-        vad="fake-vad",
+    goog.LLM.assert_called_once_with(
+        model=agent.GEMINI_MODEL, thinking_config=agent.GEMINI_THINKING
     )
+
+    kwargs = session_cls.call_args.kwargs
+    assert kwargs["stt"] is dg.STT.return_value
+    assert kwargs["llm"] is goog.LLM.return_value
+    assert kwargs["tts"] is dg.TTS.return_value
+    assert kwargs["vad"] == "fake-vad"
+    assert kwargs["conn_options"].llm_conn_options == agent.LLM_CONN_OPTIONS
     assert result is session_cls.return_value
