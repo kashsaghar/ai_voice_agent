@@ -16,10 +16,6 @@ from pathlib import Path
 # Load environment variables
 load_dotenv()
 
-LIVEKIT_URL = os.getenv("LIVEKIT_URL")
-LIVEKIT_API_KEY = os.getenv("LIVEKIT_API_KEY")
-LIVEKIT_API_SECRET = os.getenv("LIVEKIT_API_SECRET")
-
 
 # Initialize FastAPI
 app = FastAPI(title="AI Voice Agent API")
@@ -291,7 +287,11 @@ async def save_conversation_message(customer_id: str, message: ConversationMessa
 @app.post("/api/token")
 async def create_token(request: TokenRequest):
 
-    if not LIVEKIT_URL or not LIVEKIT_API_KEY or not LIVEKIT_API_SECRET:
+    livekit_url = os.getenv("LIVEKIT_URL")
+    livekit_api_key = os.getenv("LIVEKIT_API_KEY")
+    livekit_api_secret = os.getenv("LIVEKIT_API_SECRET")
+
+    if not livekit_url or not livekit_api_key or not livekit_api_secret:
         raise HTTPException(
             status_code=500, detail="LiveKit environment variables are missing"
         )
@@ -300,7 +300,7 @@ async def create_token(request: TokenRequest):
     participant_identity = f"customer-{uuid.uuid4().hex[:8]}"
 
     token = (
-        api.AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET)
+        api.AccessToken(livekit_api_key, livekit_api_secret)
         .with_identity(participant_identity)
         .with_name("Customer")
         .with_grants(api.VideoGrants(room_join=True, room=room_name))
@@ -322,7 +322,7 @@ async def create_token(request: TokenRequest):
     participant_token = token.to_jwt()
 
     return {
-        "serverUrl": LIVEKIT_URL,
+        "serverUrl": livekit_url,
         "participantIdentity": participant_identity,
         "roomName": room_name,
         "participantToken": participant_token,

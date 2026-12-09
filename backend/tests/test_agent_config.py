@@ -6,7 +6,8 @@ import agent
 
 
 def test_assistant_is_a_voice_friendly_agent():
-    assistant = agent.Assistant()
+    state = agent.ConversationState(session_id="test-session", customer_id="test-customer")
+    assistant = agent.Assistant(state)
     text = assistant.instructions.lower()
     assert isinstance(assistant, Agent)
     assert "short" in text

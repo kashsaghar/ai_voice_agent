@@ -26,8 +26,8 @@ def client():
     return TestClient(main.app)
 
 
-def request_token(client):
-    response = client.post("/api/token")
+def request_token(client, customer_id="test-customer-123"):
+    response = client.post("/api/token", json={"customer_id": customer_id})
     assert response.status_code == 200
     return response.json()
 
@@ -55,10 +55,11 @@ def test_token_response_has_the_fields_the_frontend_reads(client):
         "participantIdentity",
         "roomName",
         "participantToken",
+        "customerId",
     }
     assert data["serverUrl"] == SERVER_URL
     assert data["roomName"].startswith("voice-room-")
-    assert data["participantIdentity"].startswith("user-")
+    assert data["participantIdentity"].startswith("customer-")
 
 
 def test_token_is_signed_with_the_secret_and_grants_room_access(client):
@@ -97,13 +98,13 @@ def test_every_request_gets_a_fresh_room_and_identity(client):
 )
 def test_missing_livekit_setting_returns_a_clean_500(client, monkeypatch, missing):
     monkeypatch.delenv(missing)
-    response = client.post("/api/token")
+    response = client.post("/api/token", json={"customer_id": "test-customer-123"})
     assert response.status_code == 500
-    assert "not configured" in response.json()["detail"]
+    assert "missing" in response.json()["detail"].lower()
 
 
 def test_response_never_contains_the_api_secret(client):
-    response = client.post("/api/token")
+    response = client.post("/api/token", json={"customer_id": "test-customer-123"})
     assert API_SECRET not in response.text
 
 

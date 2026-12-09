@@ -1,43 +1,8 @@
 import { useState } from "react";
-import {
-  LiveKitRoom,
-  RoomAudioRenderer,
-  useTranscriptions,
-  useLocalParticipant,
-} from "@livekit/components-react";
+import { LiveKitRoom, RoomAudioRenderer } from "@livekit/components-react";
+import Avatar from "./Avatar";
+import Transcript from "./Transcript";
 import "./App.css";
-
-function TranscriptPanel() {
-  const transcriptions = useTranscriptions();
-  const { localParticipant } = useLocalParticipant();
-
-  return (
-    <section className="transcript">
-      <h2>Conversation</h2>
-
-      {transcriptions.length === 0 ? (
-        <p>Waiting for conversation...</p>
-      ) : (
-        transcriptions.map((item, index) => {
-          const isUser =
-            item.participantInfo?.identity === localParticipant.identity;
-
-          return (
-            <div
-              key={index}
-              className={`transcript-message ${
-                isUser ? "user-message" : "agent-message"
-              }`}
-            >
-              <strong>{isUser ? "You" : "AI Assistant"}</strong>
-              <p>{item.text}</p>
-            </div>
-          );
-        })
-      )}
-    </section>
-  );
-}
 
 function App() {
   const [session, setSession] = useState(null);
@@ -84,18 +49,40 @@ function App() {
   }
 
   return (
-    <main>
-      <h1>AI Voice Agent</h1>
-      <p>Talk to your AI appointment assistant.</p>
+    <div className="app">
+      <header className="app-header">
+        <h1 className="app-title">AI Voice Agent</h1>
+
+        {session && (
+          <div className="app-header-actions">
+            <span className="connection-status connection-status-connected">
+              <span className="connection-status-dot" />
+              Connected
+            </span>
+            <button
+              type="button"
+              className="end-session-button"
+              onClick={() => setSession(null)}
+            >
+              End Session
+            </button>
+          </div>
+        )}
+      </header>
 
       {!session ? (
-        <>
-          <button onClick={startSession} disabled={loading}>
+        <main className="start-screen">
+          <p className="start-screen-subtitle">Talk to your AI appointment assistant.</p>
+          <button
+            type="button"
+            className="start-session-button"
+            onClick={startSession}
+            disabled={loading}
+          >
             {loading ? "Connecting..." : "Start Voice Session"}
           </button>
-
-          {error && <p style={{ color: "red" }}>{error}</p>}
-        </>
+          {error && <p className="start-screen-error">{error}</p>}
+        </main>
       ) : (
         <LiveKitRoom
           serverUrl={session.serverUrl}
@@ -104,16 +91,17 @@ function App() {
           audio={true}
           video={false}
           onDisconnected={() => setSession(null)}
+          className="session-room"
         >
           <RoomAudioRenderer />
 
-          <p>Connected! Your microphone is ready.</p>
-          <p>Speak to your AI assistant.</p>
-
-          <TranscriptPanel />
+          <main className="session-layout">
+            <Avatar />
+            <Transcript />
+          </main>
         </LiveKitRoom>
       )}
-    </main>
+    </div>
   );
 }
 

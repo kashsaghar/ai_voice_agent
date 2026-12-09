@@ -22,6 +22,20 @@ vi.mock('@livekit/components-react', async () => {
   }
 })
 
+vi.mock('./Avatar', async () => {
+  const { createElement } = await import('react')
+  return {
+    default: () => createElement('div', { 'data-testid': 'avatar' }),
+  }
+})
+
+vi.mock('./Transcript', async () => {
+  const { createElement } = await import('react')
+  return {
+    default: () => createElement('div', { 'data-testid': 'transcript' }),
+  }
+})
+
 import App from './App.jsx'
 
 const SESSION = {
@@ -54,13 +68,19 @@ describe('App', () => {
     expect(screen.queryByTestId('livekit-room')).not.toBeInTheDocument()
   })
 
-  it('requests a token from the backend with a POST', async () => {
+  it('requests a token from the backend with a POST and the customer id', async () => {
     fetchMock.mockResolvedValue(jsonResponse(SESSION))
     render(<App />)
     await userEvent.setup().click(startButton())
     await screen.findByTestId('livekit-room')
-    expect(fetchMock).toHaveBeenCalledWith('http://127.0.0.1:8000/api/token', {
-      method: 'POST',
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, options] = fetchMock.mock.calls[0]
+    expect(url).toBe('http://127.0.0.1:8000/api/token')
+    expect(options.method).toBe('POST')
+    expect(options.headers).toEqual({ 'Content-Type': 'application/json' })
+    expect(JSON.parse(options.body)).toEqual({
+      customer_id: expect.any(String),
     })
   })
 
@@ -74,7 +94,7 @@ describe('App', () => {
     expect(await screen.findByTestId('livekit-room')).toBeInTheDocument()
   })
 
-  it('joins the room with the returned token, microphone on and video off', async () => {
+  it('joins the room with the returned token, microphone on and video off, and renders the avatar and transcript', async () => {
     fetchMock.mockResolvedValue(jsonResponse(SESSION))
     render(<App />)
     await userEvent.setup().click(startButton())
@@ -85,8 +105,22 @@ describe('App', () => {
     expect(room).toHaveAttribute('data-audio', 'true')
     expect(room).toHaveAttribute('data-video', 'false')
     expect(screen.getByTestId('audio-renderer')).toBeInTheDocument()
-    expect(screen.getByText(/connected! your microphone is ready/i)).toBeInTheDocument()
+    expect(screen.getByTestId('avatar')).toBeInTheDocument()
+    expect(screen.getByTestId('transcript')).toBeInTheDocument()
+    expect(screen.getByText('Connected')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /start voice session/i })).not.toBeInTheDocument()
+  })
+
+  it('shows an End Session control while connected and returns to the start screen when clicked', async () => {
+    fetchMock.mockResolvedValue(jsonResponse(SESSION))
+    render(<App />)
+    await userEvent.setup().click(startButton())
+    await screen.findByTestId('livekit-room')
+
+    await userEvent.setup().click(screen.getByRole('button', { name: 'End Session' }))
+
+    expect(startButton()).toBeEnabled()
+    expect(screen.queryByTestId('livekit-room')).not.toBeInTheDocument()
   })
 
   it('shows an error and stays on the start screen when the backend returns an error', async () => {
