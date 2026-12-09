@@ -11,6 +11,11 @@ __pycache__/
 # Node
 node_modules/
 dist/
+coverage/
+.vite/
+
+# Design/reference scratch files (not part of the app)
+artifacts/
 
 # OS / editor
 .DS_Store
