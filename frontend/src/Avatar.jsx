@@ -1,9 +1,21 @@
 import { useEffect, useRef, useState } from "react";
-import { useVoiceAssistant } from "@livekit/components-react";
+import {
+  useIsSpeaking,
+  useLocalParticipant,
+  useVoiceAssistant,
+} from "@livekit/components-react";
 import { TalkingHead } from "@met4citizen/talkinghead";
 import { HeadAudio } from "@met4citizen/headaudio/dist/headaudio.min.mjs";
 import headWorkletUrl from "@met4citizen/headaudio/dist/headworklet.min.mjs?url";
 import headModelUrl from "@met4citizen/headaudio/dist/model-en-mixed.bin?url";
+import {
+  classifyAssistantResponse,
+  EXPRESSION_RESET_DELAY_MS,
+  NOD_COOLDOWN_MS,
+  NOD_GESTURE_DURATION_SECONDS,
+  NOD_GESTURE_TRANSITION_MS,
+  registerAvatarAnimations,
+} from "./avatarExpressions";
 
 const AVATAR_URL = "/avatars/brunette.glb";
 
@@ -24,11 +36,17 @@ function Avatar() {
   const headRef = useRef(null);
   const headAudioRef = useRef(null);
   const sourceNodeRef = useRef(null);
+  const processedTranscriptionIdsRef = useRef(new Set());
+  const lastNodAtRef = useRef(null);
 
   const [status, setStatus] = useState("loading");
   const [error, setError] = useState("");
+  const [expression, setExpression] = useState("neutral");
+  const [expressionRevision, setExpressionRevision] = useState(0);
 
-  const { state, audioTrack } = useVoiceAssistant();
+  const { state, audioTrack, agentTranscriptions = [] } = useVoiceAssistant();
+  const { localParticipant } = useLocalParticipant();
+  const userIsSpeaking = useIsSpeaking(localParticipant);
 
   // Load the 3D avatar and wire up audio-driven lip-sync once on mount.
   useEffect(() => {
@@ -50,9 +68,14 @@ function Avatar() {
 
       try {
         await head.audioCtx.audioWorklet.addModule(headWorkletUrl);
+        if (cancelled) return;
 
         const headaudio = new HeadAudio(head.audioCtx, {});
         await headaudio.loadModel(headModelUrl);
+        if (cancelled) {
+          headaudio.disconnect();
+          return;
+        }
 
         headaudio.onvalue = (key, value) => {
           const morphTarget = head.mtAvatar?.[key];
@@ -69,7 +92,10 @@ function Avatar() {
           lipsyncLang: "en",
         });
 
-        if (!cancelled) setStatus("ready");
+        if (!cancelled) {
+          registerAvatarAnimations(head);
+          setStatus("ready");
+        }
       } catch (err) {
         if (!cancelled) {
           setError(err.message || "Failed to load the avatar");
@@ -82,6 +108,7 @@ function Avatar() {
 
     return () => {
       cancelled = true;
+      headRef.current?.stopGesture(NOD_GESTURE_TRANSITION_MS);
       sourceNodeRef.current?.disconnect();
       headAudioRef.current?.disconnect();
       headRef.current?.dispose();
@@ -117,6 +144,88 @@ function Avatar() {
       }
     };
   }, [status, mediaStreamTrack]);
+
+  useEffect(() => {
+    const head = headRef.current;
+    if (status === "ready" && head) {
+      head.setMood(expression);
+    }
+  }, [expression, status]);
+
+  // Process only finalized agent transcription segments. A stable segment ID
+  // prevents the final update from being handled more than once.
+  useEffect(() => {
+    const head = headRef.current;
+    if (status !== "ready" || !head) return;
+
+    for (const segment of agentTranscriptions) {
+      if (!segment.final || processedTranscriptionIdsRef.current.has(segment.id)) {
+        continue;
+      }
+
+      processedTranscriptionIdsRef.current.add(segment.id);
+      const response = classifyAssistantResponse(segment.text);
+      setExpression(response.expression);
+      setExpressionRevision((revision) => revision + 1);
+
+      const now = Date.now();
+      const lastNodAt = lastNodAtRef.current;
+      if (
+        response.shouldNod &&
+        state === "speaking" &&
+        (lastNodAt === null || now - lastNodAt >= NOD_COOLDOWN_MS)
+      ) {
+        head.playGesture(
+          "nod",
+          NOD_GESTURE_DURATION_SECONDS,
+          false,
+          NOD_GESTURE_TRANSITION_MS,
+        );
+        lastNodAtRef.current = now;
+      }
+    }
+  }, [agentTranscriptions, state, status]);
+
+  // Nod occasionally while the user is actively speaking and the agent is
+  // listening. The shared cooldown prevents overlap with response nods.
+  useEffect(() => {
+    const head = headRef.current;
+    if (status !== "ready" || state !== "listening" || !userIsSpeaking || !head) {
+      return undefined;
+    }
+
+    const nodWhileListening = () => {
+      const now = Date.now();
+      const lastNodAt = lastNodAtRef.current;
+      if (lastNodAt === null || now - lastNodAt >= NOD_COOLDOWN_MS) {
+        head.playGesture(
+          "nod",
+          NOD_GESTURE_DURATION_SECONDS,
+          false,
+          NOD_GESTURE_TRANSITION_MS,
+        );
+        lastNodAtRef.current = now;
+      }
+    };
+
+    nodWhileListening();
+    const interval = setInterval(nodWhileListening, NOD_COOLDOWN_MS);
+    return () => clearInterval(interval);
+  }, [state, status, userIsSpeaking]);
+
+  // Hold the expression through speech, then ease back to neutral. A new
+  // completed response or a return to speaking restarts/cancels this timer.
+  useEffect(() => {
+    if (status !== "ready" || expression === "neutral" || state === "speaking") {
+      return undefined;
+    }
+
+    const timeout = setTimeout(
+      () => setExpression("neutral"),
+      EXPRESSION_RESET_DELAY_MS,
+    );
+    return () => clearTimeout(timeout);
+  }, [expression, expressionRevision, state, status]);
 
   // Face the camera while speaking, and turn/tilt the head to one side while
   // listening, as a visual cue that the avatar is paying attention.

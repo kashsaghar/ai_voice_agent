@@ -2,7 +2,24 @@ import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+const avatarLoader = vi.hoisted(() => ({
+  load: vi.fn(),
+  hold: false,
+  resolve: null,
+}))
+const livekitLoader = vi.hoisted(() => ({
+  load: vi.fn(),
+  hold: false,
+  resolve: null,
+}))
+
 vi.mock('@livekit/components-react', async () => {
+  livekitLoader.load()
+  if (livekitLoader.hold) {
+    await new Promise((resolve) => {
+      livekitLoader.resolve = resolve
+    })
+  }
   const { createElement } = await import('react')
   return {
     LiveKitRoom: ({ children, serverUrl, token, audio, video, onDisconnected }) =>
@@ -23,6 +40,12 @@ vi.mock('@livekit/components-react', async () => {
 })
 
 vi.mock('./Avatar', async () => {
+  avatarLoader.load()
+  if (avatarLoader.hold) {
+    await new Promise((resolve) => {
+      avatarLoader.resolve = resolve
+    })
+  }
   const { createElement } = await import('react')
   return {
     default: () => createElement('div', { 'data-testid': 'avatar' }),
@@ -55,6 +78,10 @@ describe('App', () => {
   beforeEach(() => {
     fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
+    avatarLoader.hold = false
+    avatarLoader.resolve = null
+    livekitLoader.hold = false
+    livekitLoader.resolve = null
   })
 
   afterEach(() => {
@@ -66,6 +93,29 @@ describe('App', () => {
     expect(screen.getByRole('heading', { name: 'AI Voice Agent' })).toBeInTheDocument()
     expect(startButton()).toBeEnabled()
     expect(screen.queryByTestId('livekit-room')).not.toBeInTheDocument()
+  })
+
+  it('loads session and avatar chunks on demand with loading placeholders', async () => {
+    livekitLoader.hold = true
+    avatarLoader.hold = true
+    fetchMock.mockResolvedValue(jsonResponse(SESSION))
+    render(<App />)
+
+    expect(avatarLoader.load).not.toHaveBeenCalled()
+    expect(livekitLoader.load).not.toHaveBeenCalled()
+    await userEvent.setup().click(startButton())
+    expect(await screen.findByText('Loading voice session...')).toBeInTheDocument()
+
+    expect(livekitLoader.load).toHaveBeenCalledTimes(1)
+    expect(avatarLoader.load).not.toHaveBeenCalled()
+    livekitLoader.resolve()
+    await screen.findByTestId('livekit-room')
+    expect(await screen.findByText('Loading avatar...')).toBeInTheDocument()
+    expect(avatarLoader.load).toHaveBeenCalledTimes(1)
+
+    avatarLoader.resolve()
+    expect(await screen.findByTestId('avatar')).toBeInTheDocument()
+    avatarLoader.hold = false
   })
 
   it('requests a token from the backend with a POST and the customer id', async () => {
@@ -105,7 +155,7 @@ describe('App', () => {
     expect(room).toHaveAttribute('data-audio', 'true')
     expect(room).toHaveAttribute('data-video', 'false')
     expect(screen.getByTestId('audio-renderer')).toBeInTheDocument()
-    expect(screen.getByTestId('avatar')).toBeInTheDocument()
+    expect(await screen.findByTestId('avatar')).toBeInTheDocument()
     expect(screen.getByTestId('transcript')).toBeInTheDocument()
     expect(screen.getByText('Connected')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: /start voice session/i })).not.toBeInTheDocument()

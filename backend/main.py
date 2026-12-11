@@ -7,11 +7,20 @@ from typing import Optional
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from livekit import api
 
 import sqlite3
 from pathlib import Path
+
+from customer_validation import normalize_contact_number, normalize_customer_name
+from service_catalog import (
+    APPOINTMENT_SLOTS,
+    CLOSED_WEEKDAY,
+    appointment_slots_for_date,
+    canonical_service_name,
+    service_catalog_payload,
+)
 
 # Load environment variables
 load_dotenv()
@@ -57,11 +66,20 @@ def initialize_database():
             CREATE TABLE IF NOT EXISTS customers (
                 customer_id TEXT PRIMARY KEY,
                 customer_name TEXT,
+                contact_number TEXT,
                 service TEXT,
                 preferred_date TEXT,
                 preferred_time TEXT
             )
         """)
+
+        customer_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(customers)")
+        }
+        if "contact_number" not in customer_columns:
+            connection.execute(
+                "ALTER TABLE customers ADD COLUMN contact_number TEXT"
+            )
 
         # Store conversation messages
         connection.execute("""
@@ -99,9 +117,47 @@ initialize_database()
 # Request models
 class CustomerDetails(BaseModel):
     customer_name: Optional[str] = None
+    contact_number: Optional[str] = None
     service: Optional[str] = None
     preferred_date: Optional[str] = None
     preferred_time: Optional[str] = None
+
+    @field_validator("customer_name")
+    @classmethod
+    def validate_customer_name(cls, value: str | None) -> str | None:
+        return normalize_customer_name(value) if value is not None else None
+
+    @field_validator("contact_number")
+    @classmethod
+    def validate_contact_number(cls, value: str | None) -> str | None:
+        return normalize_contact_number(value) if value is not None else None
+
+    @field_validator("service")
+    @classmethod
+    def validate_service(cls, value: str | None) -> str | None:
+        return canonical_service_name(value) if value is not None else None
+
+    @field_validator("preferred_date")
+    @classmethod
+    def validate_preferred_date(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            selected_date = date.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError("Use YYYY-MM-DD for the appointment date.") from exc
+        if selected_date < date.today():
+            raise ValueError("Cannot book a past date.")
+        if selected_date.weekday() == CLOSED_WEEKDAY:
+            raise ValueError("We are closed on Sundays.")
+        return value
+
+    @field_validator("preferred_time")
+    @classmethod
+    def validate_preferred_time(cls, value: str | None) -> str | None:
+        if value is not None and value not in APPOINTMENT_SLOTS:
+            raise ValueError("Choose an available appointment time.")
+        return value
 
 
 class TokenRequest(BaseModel):
@@ -122,15 +178,48 @@ class BookingRequest(BaseModel):
     service: str
     appointment_date: str
     appointment_time: str
+    customer_confirmed: bool = False
+
+    @field_validator("service")
+    @classmethod
+    def validate_service(cls, value: str) -> str:
+        return canonical_service_name(value)
+
 
 class RescheduleRequest(BaseModel):
     appointment_date: str
     appointment_time: str
-    
+
+    @field_validator("appointment_date")
+    @classmethod
+    def validate_appointment_date(cls, value: str) -> str:
+        try:
+            selected_date = date.fromisoformat(value)
+        except ValueError as exc:
+            raise ValueError("Use YYYY-MM-DD for the appointment date.") from exc
+        if selected_date < date.today():
+            raise ValueError("Cannot reschedule to a past date.")
+        if selected_date.weekday() == CLOSED_WEEKDAY:
+            raise ValueError("We are closed on Sundays.")
+        return value
+
+    @field_validator("appointment_time")
+    @classmethod
+    def validate_appointment_time(cls, value: str) -> str:
+        if value not in APPOINTMENT_SLOTS:
+            raise ValueError("Choose an available appointment time.")
+        return value
+
+
 # Health check
 @app.get("/")
 async def root():
     return {"message": "AI Voice Agent API is running"}
+
+
+@app.get("/api/services")
+async def get_available_services():
+    return {"services": service_catalog_payload()}
 
 
 # Get customer details from SQLite
@@ -166,6 +255,7 @@ async def get_customer_details(customer_id: str):
     return {
         "customer_id": customer["customer_id"],
         "customer_name": customer["customer_name"],
+        "contact_number": customer["contact_number"],
         "service": customer["service"],
         "preferred_date": customer["preferred_date"],
         "preferred_time": customer["preferred_time"],
@@ -193,6 +283,7 @@ async def update_customer_details(customer_id: str, details: CustomerDetails):
             if value is not None:
                 if key not in [
                     "customer_name",
+                    "contact_number",
                     "service",
                     "preferred_date",
                     "preferred_time",
@@ -345,14 +436,12 @@ async def check_availability(request: AvailabilityRequest):
             status_code=400, detail="Cannot book appointments in the past."
         )
 
-    if selected_date.weekday() == 6:
+    if selected_date.weekday() == CLOSED_WEEKDAY:
         return {
             "date": request.appointment_date,
             "available_slots": [],
             "message": "We are closed on Sundays.",
         }
-
-    all_slots = ["09:00", "10:00", "11:00", "12:00", "13:00", "14:00", "15:00", "16:00"]
 
     with get_db_connection() as connection:
         booked_slots = connection.execute(
@@ -367,7 +456,8 @@ async def check_availability(request: AvailabilityRequest):
 
     booked_times = {row["appointment_time"] for row in booked_slots}
 
-    available_slots = [slot for slot in all_slots if slot not in booked_times]
+    date_slots = appointment_slots_for_date(selected_date)
+    available_slots = [slot for slot in date_slots if slot not in booked_times]
 
     # Hide slots that have already passed today.
     if selected_date == date.today():
@@ -381,6 +471,12 @@ async def check_availability(request: AvailabilityRequest):
 
 @app.post("/api/appointments/book")
 async def book_appointment(request: BookingRequest):
+    if not request.customer_confirmed:
+        raise HTTPException(
+            status_code=400,
+            detail="Customer confirmation is required before booking.",
+        )
+
     try:
         selected_date = date.fromisoformat(request.appointment_date)
         selected_time = time.fromisoformat(request.appointment_time)
@@ -390,22 +486,14 @@ async def book_appointment(request: BookingRequest):
     if selected_date < date.today():
         raise HTTPException(status_code=400, detail="Cannot book a past date.")
 
-    if selected_date.weekday() == 6:
+    if selected_date.weekday() == CLOSED_WEEKDAY:
         raise HTTPException(status_code=400, detail="We are closed on Sundays.")
 
-    valid_slots = [
-        "09:00",
-        "10:00",
-        "11:00",
-        "12:00",
-        "13:00",
-        "14:00",
-        "15:00",
-        "16:00",
-    ]
-
-    if request.appointment_time not in valid_slots:
-        raise HTTPException(status_code=400, detail="Invalid appointment time.")
+    if request.appointment_time not in appointment_slots_for_date(selected_date):
+        raise HTTPException(
+            status_code=400,
+            detail="This appointment time is outside business hours.",
+        )
 
     if selected_date == date.today() and selected_time <= datetime.now().time():
         raise HTTPException(status_code=400, detail="This time slot has passed.")
@@ -416,12 +504,52 @@ async def book_appointment(request: BookingRequest):
         conn.execute("BEGIN IMMEDIATE")
 
         customer = conn.execute(
-            "SELECT customer_id FROM customers WHERE customer_id = ?",
+            """
+            SELECT customer_id, customer_name, contact_number, service,
+                   preferred_date, preferred_time
+            FROM customers
+            WHERE customer_id = ?
+            """,
             (request.customer_id,),
         ).fetchone()
 
         if not customer:
             raise HTTPException(status_code=404, detail="Customer not found.")
+
+        if not customer["customer_name"] or not customer["contact_number"]:
+            raise HTTPException(
+                status_code=400,
+                detail="Full name and contact number are required before booking.",
+            )
+
+        if not all(
+            [
+                customer["service"],
+                customer["preferred_date"],
+                customer["preferred_time"],
+            ]
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Service, date, and time must be saved before booking.",
+            )
+
+        try:
+            normalize_customer_name(customer["customer_name"])
+            normalize_contact_number(customer["contact_number"])
+            stored_service = canonical_service_name(customer["service"])
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if (
+            request.service != stored_service
+            or request.appointment_date != customer["preferred_date"]
+            or request.appointment_time != customer["preferred_time"]
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Booking details must match the saved customer details.",
+            )
 
         existing = conn.execute(
             """
@@ -458,6 +586,7 @@ async def book_appointment(request: BookingRequest):
             "message": "Appointment booked successfully.",
             "appointment_id": cursor.lastrowid,
             "customer_id": request.customer_id,
+            "customer_name": customer["customer_name"],
             "service": request.service,
             "appointment_date": request.appointment_date,
             "appointment_time": request.appointment_time,
@@ -473,20 +602,39 @@ async def book_appointment(request: BookingRequest):
 
 
 @app.get("/api/customers/{customer_id}/appointments")
-async def get_customer_appointments(customer_id: str):
+async def get_customer_appointments(customer_id: str, history: bool = False):
     conn = get_db_connection()
 
     try:
-        appointments = conn.execute(
-            """
-            SELECT appointment_id, service, appointment_date,
-                   appointment_time, status
-            FROM appointments
-            WHERE customer_id = ?
-            ORDER BY appointment_date, appointment_time
-            """,
-            (customer_id,),
-        ).fetchall()
+        if history:
+            appointments = conn.execute(
+                """
+                SELECT appointment_id, service, appointment_date,
+                       appointment_time, status
+                FROM appointments
+                WHERE customer_id = ?
+                ORDER BY appointment_date, appointment_time
+                """,
+                (customer_id,),
+            ).fetchall()
+        else:
+            today = date.today().isoformat()
+            current_time = datetime.now().strftime("%H:%M")
+            appointments = conn.execute(
+                """
+                SELECT appointment_id, service, appointment_date,
+                       appointment_time, status
+                FROM appointments
+                WHERE customer_id = ?
+                  AND status = 'confirmed'
+                  AND (
+                    appointment_date > ?
+                    OR (appointment_date = ? AND appointment_time > ?)
+                  )
+                ORDER BY appointment_date, appointment_time
+                """,
+                (customer_id, today, today, current_time),
+            ).fetchall()
 
         return {
             "customer_id": customer_id,
@@ -556,16 +704,11 @@ async def reschedule_appointment(
     if selected_date < date.today():
         raise HTTPException(400, "Cannot reschedule to a past date.")
 
-    if selected_date.weekday() == 6:
+    if selected_date.weekday() == CLOSED_WEEKDAY:
         raise HTTPException(400, "We are closed on Sundays.")
 
-    valid_slots = [
-        "09:00", "10:00", "11:00", "12:00",
-        "13:00", "14:00", "15:00", "16:00"
-    ]
-
-    if request.appointment_time not in valid_slots:
-        raise HTTPException(400, "Invalid appointment time.")
+    if request.appointment_time not in appointment_slots_for_date(selected_date):
+        raise HTTPException(400, "This appointment time is outside business hours.")
 
     if selected_date == date.today() and selected_time <= datetime.now().time():
         raise HTTPException(400, "This time slot has passed.")
@@ -615,6 +758,19 @@ async def reschedule_appointment(
                 request.appointment_time,
                 appointment_id
             )
+        )
+
+        conn.execute(
+            """
+            UPDATE customers
+            SET preferred_date = ?, preferred_time = ?
+            WHERE customer_id = ?
+            """,
+            (
+                request.appointment_date,
+                request.appointment_time,
+                appointment["customer_id"],
+            ),
         )
 
         conn.commit()

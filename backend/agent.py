@@ -1,12 +1,20 @@
 import asyncio
+from datetime import date
 import logging
 import time
 import json
 import os
 
 import httpx
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from dotenv import load_dotenv
+from customer_validation import normalize_contact_number, normalize_customer_name
+from service_catalog import (
+    SERVICE_CATALOG,
+    CONTACT_EMAIL,
+    business_hours_description,
+    canonical_service_name,
+)
 
 load_dotenv()
 
@@ -49,9 +57,12 @@ class ConversationState:
     session_id: str
     customer_id: str
     customer_name: str | None = None
+    contact_number: str | None = None
     service: str | None = None
     preferred_date: str | None = None
     preferred_time: str | None = None
+    availability_checked_for: str | None = None
+    available_slots: tuple[str, ...] = field(default_factory=tuple)
 
 
 class Assistant(Agent):
@@ -63,23 +74,53 @@ class Assistant(Agent):
     ) -> None:
 
         self.state = state
+        service_descriptions = "\n".join(
+            f"- {service.name}: {service.description}" for service in SERVICE_CATALOG
+        )
+        business_hours = business_hours_description()
+        current_date = date.today().isoformat()
 
         instructions = (
-            "You are a friendly and professional AI appointment assistant. "
-            "Your purpose is to help customers book and manage appointments.\n\n"
+            "You are a friendly and professional customer-support and appointment "
+            "assistant for a general technology service center.\n\n"
             "CONVERSATION STYLE:\n"
             "- Speak naturally, like a helpful human receptionist.\n"
             "- Keep responses short and easy to understand.\n"
             "- Ask only one question at a time.\n"
-            "- Do not ask for information the customer has already provided.\n"
+            "- Do not ask for information the user has already provided.\n"
+            "- Say appointment times naturally, such as 2 PM, not 14:00 or fourteen hundred.\n"
+            "- Say dates naturally, such as December 14, 2026.\n"
             "- Be polite, patient, and welcoming.\n\n"
+            "AVAILABLE SERVICES:\n"
+            f"{service_descriptions}\n\n"
+            "CUSTOMER SUPPORT:\n"
+            "- Answer service questions using only the service descriptions above.\n"
+            "- Treat the fixed service list as authoritative even if saved history "
+            "mentions a different or unavailable service.\n"
+            f"- Business hours: {business_hours}\n"
+            f"- Contact email: {CONTACT_EMAIL}. Share this exact email when asked for "
+            "contact details; do not invent a phone number or address.\n"
+            "- No prices, address, phone number, detailed policies, or additional "
+            "service procedures are configured. If asked, say that information is "
+            "not available rather than guessing.\n"
+            "- For live availability, use check_available_slots and report only its results.\n\n"
             "CUSTOMER DETAILS:\n"
-            "- Save a name, service, date, or time only when the customer explicitly provides it.\n"
+            "- Before booking, collect the customer's full name, contact number, "
+            "service from the list above, preferred date, and preferred time.\n"
+            "- Ask for missing details naturally, one at a time. Reuse saved details "
+            "when appropriate, but confirm or update them with the customer.\n"
+            "- A full name must include at least two name parts. Contact numbers must "
+            "contain 8 to 15 digits, optionally formatted with a leading +.\n"
+            "- Save a detail only when the customer explicitly provides or confirms it.\n"
             "- Use update_appointment_details to save explicitly provided or corrected details.\n"
             "- Never guess a missing detail or infer a preferred time from an availability request.\n"
             "- Do not overwrite existing details with empty or missing values.\n"
-            "- If the customer asks a question instead of providing a detail, do not save anything.\n"
-            "- Relative dates can be stored as spoken, but convert dates to YYYY-MM-DD for API calls.\n\n"
+            "- If the user asks a question instead of providing a detail, do not save anything.\n"
+            "- Only offer and save an exact service from the available services list. "
+            "If the requested service is not listed, explain that it is not offered.\n"
+            "- Convert dates to YYYY-MM-DD and use a listed HH:MM appointment slot.\n\n"
+            f"CURRENT DATE: {current_date}. Use this date when interpreting relative "
+            "requests and when deciding which year a spoken date belongs to.\n\n"
             "AVAILABILITY:\n"
             "- Whenever the customer asks what times or slots are available, you MUST call "
             "check_available_slots before answering.\n"
@@ -90,12 +131,14 @@ class Assistant(Agent):
             "- Report only the slots returned by the API.\n"
             "- Never say you checked availability unless the tool returned a successful result.\n\n"
             "BOOKING:\n"
-            "- Before booking, make sure you know the customer's service, date, and selected time.\n"
-            "- Check availability for the requested date before attempting a booking if it has not "
-            "already been checked during this request.\n"
-            "- The customer must clearly ask you to book or confirm the selected slot.\n"
-            "- When the customer clearly asks to book, call book_appointment.\n"
-            "- Do not treat saving customer preferences as creating an appointment.\n"
+            "- For a booking, collect and save all five required details before checking "
+            "availability for the selected date and time.\n"
+            "- Confirm the selected time appears in the latest availability result for that date.\n"
+            "- Summarize the customer's full name, contact number, service, date, and time, "
+            "then ask for explicit confirmation before booking.\n"
+            "- Call book_appointment only after the customer confirms the summarized details. "
+            "Set customer_confirmed to true only for that explicit confirmation.\n"
+            "- Do not treat saving customer preferences or asking about availability as booking.\n"
             "- Only say a booking is confirmed if book_appointment returns a successful confirmation "
             "from the API.\n"
             "- If the booking API reports that the slot is unavailable, explain that and offer "
@@ -103,7 +146,11 @@ class Assistant(Agent):
             "- Never claim that someone will confirm later when the API has already returned "
             "a definite result.\n\n"
             "EXISTING APPOINTMENTS:\n"
-            "- When the customer asks about their bookings, call get_customer_appointments.\n"
+            "- When the customer asks about their bookings, call get_customer_appointments "
+            "with history=false for active upcoming appointments.\n"
+            "- Only set history=true when the customer explicitly asks for past bookings or "
+            "booking history. In history results, present cancelled appointments separately "
+            "and preserve their returned status.\n"
             "- Report only appointments returned by that tool.\n"
             "- If there are multiple appointments and the customer has not identified one, "
             "ask which appointment they mean before changing or cancelling anything.\n"
@@ -133,6 +180,7 @@ class Assistant(Agent):
             "- Do not use emojis, markdown, lists, or special symbols in spoken responses.\n\n"
             "RETURNING CUSTOMER DETAILS:\n"
             f"- Customer name: {state.customer_name or 'Not provided'}\n"
+            f"- Contact number: {state.contact_number or 'Not provided'}\n"
             f"- Service: {state.service or 'Not provided'}\n"
             f"- Preferred date: {state.preferred_date or 'Not provided'}\n"
             f"- Preferred time: {state.preferred_time or 'Not provided'}\n"
@@ -172,6 +220,7 @@ class Assistant(Agent):
         self,
         context: RunContext,
         customer_name: str | None = None,
+        contact_number: str | None = None,
         service: str | None = None,
         preferred_date: str | None = None,
         preferred_time: str | None = None,
@@ -179,6 +228,7 @@ class Assistant(Agent):
 
         updates = {
             "customer_name": customer_name,
+            "contact_number": contact_number,
             "service": service,
             "preferred_date": preferred_date,
             "preferred_time": preferred_time,
@@ -189,6 +239,20 @@ class Assistant(Agent):
             return "No customer details were provided to save."
 
         try:
+            if "customer_name" in updates:
+                updates["customer_name"] = normalize_customer_name(
+                    updates["customer_name"]
+                )
+            if "contact_number" in updates:
+                updates["contact_number"] = normalize_contact_number(
+                    updates["contact_number"]
+                )
+            if "service" in updates:
+                updates["service"] = canonical_service_name(updates["service"])
+        except ValueError as exc:
+            return str(exc)
+
+        try:
             async with httpx.AsyncClient(timeout=10.0) as client:
                 response = await client.put(
                     f"{FASTAPI_BASE_URL}/api/customers/{self.state.customer_id}",
@@ -196,8 +260,16 @@ class Assistant(Agent):
                 )
                 response.raise_for_status()
 
+            previous_date = self.state.preferred_date
             for key, value in updates.items():
                 setattr(self.state, key, value)
+
+            if (
+                "preferred_date" in updates
+                and updates["preferred_date"] != previous_date
+            ):
+                self.state.availability_checked_for = None
+                self.state.available_slots = ()
 
             logger.info("Customer details saved to FastAPI: %s", list(updates))
 
@@ -213,80 +285,6 @@ class Assistant(Agent):
 
     @function_tool(
         description=(
-            "Book an appointment using the customer's currently saved service, "
-            "date, and time. Call this only when the customer explicitly asks "
-            "to book or confirms they want to proceed. Do not claim the booking "
-            "is confirmed unless this tool returns a successful API response."
-        )
-    )
-    async def book_appointment(
-        self,
-        context: RunContext,
-    ) -> str:
-
-        if not all(
-            [
-                self.state.service,
-                self.state.preferred_date,
-                self.state.preferred_time,
-            ]
-        ):
-            return "Booking cannot proceed. The service, date, and time are required."
-
-        payload = {
-            "customer_id": self.state.customer_id,
-            "service": self.state.service,
-            "appointment_date": self.state.preferred_date,
-            "appointment_time": self.state.preferred_time,
-        }
-
-        try:
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                response = await client.post(
-                    f"{FASTAPI_BASE_URL}/api/appointments/book",
-                    json=payload,
-                )
-                response.raise_for_status()
-                result = response.json()
-
-            logger.info("Appointment booking successful: %s", result)
-
-            return json.dumps(
-                {
-                    "success": True,
-                    "booking": result,
-                    "message": "The appointment was successfully booked and confirmed.",
-                }
-            )
-
-        except httpx.HTTPStatusError as exc:
-            logger.warning(
-                "Appointment booking failed: %s",
-                exc.response.text,
-            )
-            try:
-                detail = exc.response.json().get("detail", "Booking failed.")
-            except ValueError:
-                detail = "Booking failed."
-
-            return json.dumps(
-                {
-                    "success": False,
-                    "message": str(detail),
-                }
-            )
-
-        except httpx.HTTPError:
-            logger.exception("Could not reach the appointment booking API.")
-            return json.dumps(
-                {
-                    "success": False,
-                    "message": "The booking service is unavailable right now.",
-                }
-            )
-
-    @function_tool(
-        description=(
             "Check appointment availability for a specific date. "
             "Call whenever the customer asks what times or slots are available. "
             "The date must be YYYY-MM-DD. Return only the API results."
@@ -299,6 +297,8 @@ class Assistant(Agent):
     ) -> str:
 
         logger.info("AVAILABILITY TOOL CALLED for date: %s", appointment_date)
+        self.state.availability_checked_for = None
+        self.state.available_slots = ()
 
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
@@ -309,6 +309,19 @@ class Assistant(Agent):
                 response.raise_for_status()
 
             result = response.json()
+            available_slots = (
+                result.get("available_slots") if isinstance(result, dict) else None
+            )
+            if not isinstance(available_slots, list) or not all(
+                isinstance(slot, str) for slot in available_slots
+            ):
+                logger.error(
+                    "Availability API returned an invalid response: %s", result
+                )
+                return "Availability could not be verified. No booking was made."
+
+            self.state.availability_checked_for = appointment_date
+            self.state.available_slots = tuple(available_slots)
             logger.info("AVAILABILITY API RESPONSE: %s", result)
             return json.dumps(result)
 
@@ -322,14 +335,16 @@ class Assistant(Agent):
 
     @function_tool(
         description=(
-            "Retrieve all appointments belonging to the current customer. "
-            "Use this before rescheduling or cancelling when the appointment ID "
-            "is not already known, and when the customer asks about existing bookings."
+            "Retrieve the current customer's appointments. The default history=false "
+            "returns active upcoming appointments only. Set history=true only when "
+            "the customer explicitly asks for past bookings or booking history; "
+            "history results include cancelled appointments and their status."
         )
     )
     async def get_customer_appointments(
         self,
         context: RunContext,
+        history: bool = False,
     ) -> str:
 
         logger.info(
@@ -341,7 +356,8 @@ class Assistant(Agent):
             async with httpx.AsyncClient(timeout=10.0) as client:
                 response = await client.get(
                     f"{FASTAPI_BASE_URL}/api/customers/"
-                    f"{self.state.customer_id}/appointments"
+                    f"{self.state.customer_id}/appointments",
+                    params={"history": "true"} if history else None,
                 )
                 response.raise_for_status()
 
@@ -359,84 +375,11 @@ class Assistant(Agent):
 
     @function_tool(
         description=(
-            "Reschedule an existing appointment. First call "
-            "get_customer_appointments to find the correct appointment ID. "
-            "If the customer has multiple appointments, ask which one they "
-            "want to change. Only call this tool after the customer has "
-            "clearly confirmed the new date and time. "
-            "The date must be YYYY-MM-DD and time must be HH:MM."
-        )
-    )
-    async def reschedule_appointment(
-        self,
-        context: RunContext,
-        appointment_id: int,
-        appointment_date: str,
-        appointment_time: str,
-    ) -> str:
-
-        payload = {
-            "appointment_date": appointment_date,
-            "appointment_time": appointment_time,
-        }
-
-        try:
-            async with httpx.AsyncClient(timeout=20.0) as client:
-                response = await client.put(
-                    f"{FASTAPI_BASE_URL}/api/appointments/"
-                    f"{appointment_id}/reschedule",
-                    json=payload,
-                )
-                response.raise_for_status()
-                result = response.json()
-
-            logger.info(
-                "Appointment rescheduled successfully: %s",
-                result,
-            )
-
-            return json.dumps(
-                {
-                    "success": True,
-                    "appointment": result,
-                    "message": "The appointment was successfully rescheduled.",
-                }
-            )
-
-        except httpx.HTTPStatusError as exc:
-            logger.warning(
-                "Appointment rescheduling failed: %s",
-                exc.response.text,
-            )
-
-            try:
-                detail = exc.response.json().get("detail", "Rescheduling failed.")
-            except ValueError:
-                detail = "Rescheduling failed."
-
-            return json.dumps(
-                {
-                    "success": False,
-                    "message": str(detail),
-                }
-            )
-
-        except httpx.HTTPError:
-            logger.exception("Could not reach the appointment rescheduling API.")
-            return json.dumps(
-                {
-                    "success": False,
-                    "message": "The rescheduling service is unavailable right now.",
-                }
-            )
-
-    @function_tool(
-        description=(
-            "Create a confirmed appointment for the current customer. "
-            "Call only after the customer clearly asks to book the selected service, "
-            "date, and time. The date must be YYYY-MM-DD and time must use HH:MM "
-            "24-hour format. The API checks availability and prevents double booking. "
-            "Only report success if this tool returns a successful API response."
+            "Create a booking only after the customer explicitly confirms the "
+            "summarized customer name, contact number, service, date, and time. "
+            "Set customer_confirmed=true only after that confirmation. "
+            "The customer details must already be saved, and availability must "
+            "have been checked for the selected date and time."
         )
     )
     async def book_appointment(
@@ -445,6 +388,7 @@ class Assistant(Agent):
         service: str,
         appointment_date: str,
         appointment_time: str,
+        customer_confirmed: bool,
     ) -> str:
 
         logger.info(
@@ -454,11 +398,37 @@ class Assistant(Agent):
             appointment_time,
         )
 
+        if not customer_confirmed:
+            return "The customer has not confirmed. No booking was made."
+
+        try:
+            service = canonical_service_name(service)
+            if not self.state.customer_name or not self.state.contact_number:
+                return "A full name and contact number are required before booking."
+            normalize_customer_name(self.state.customer_name)
+            normalize_contact_number(self.state.contact_number)
+        except ValueError as exc:
+            return str(exc)
+
+        if (
+            service != self.state.service
+            or appointment_date != self.state.preferred_date
+            or appointment_time != self.state.preferred_time
+        ):
+            return "Booking details must match the customer's saved details."
+
+        if self.state.availability_checked_for != appointment_date:
+            return "Check availability for the selected date before booking."
+
+        if appointment_time not in self.state.available_slots:
+            return "The selected time is not available. No booking was made."
+
         payload = {
             "customer_id": self.state.customer_id,
             "service": service,
             "appointment_date": appointment_date,
             "appointment_time": appointment_time,
+            "customer_confirmed": customer_confirmed,
         }
 
         try:
@@ -471,10 +441,6 @@ class Assistant(Agent):
 
             result = response.json()
             logger.info("BOOKING API RESPONSE: %s", result)
-
-            self.state.service = service
-            self.state.preferred_date = appointment_date
-            self.state.preferred_time = appointment_time
 
             return (
                 "BOOKING_API_SUCCESS: "
@@ -769,16 +735,25 @@ async def entrypoint(ctx: JobContext) -> None:
             [],
         )
 
+    saved_service = saved_details.get("service")
+    if saved_service is not None:
+        try:
+            saved_service = canonical_service_name(saved_service)
+        except ValueError:
+            logger.info("Ignoring a saved service that is no longer supported.")
+            saved_service = None
+
     state = ConversationState(
         session_id=ctx.room.name,
         customer_id=customer_id,
         customer_name=saved_details.get("customer_name"),
-        service=saved_details.get("service"),
+        contact_number=saved_details.get("contact_number"),
+        service=saved_service,
         preferred_date=saved_details.get("preferred_date"),
         preferred_time=saved_details.get("preferred_time"),
     )
 
-    logger.info("Restored customer details: %s", state)
+    logger.info("Restored customer profile for customer %s", customer_id)
 
     previous_messages = previous_messages[-30:]
 

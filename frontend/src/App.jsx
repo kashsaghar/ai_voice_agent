@@ -1,8 +1,80 @@
-import { useState } from "react";
-import { LiveKitRoom, RoomAudioRenderer } from "@livekit/components-react";
-import Avatar from "./Avatar";
-import Transcript from "./Transcript";
+import { Component, lazy, Suspense, useState } from "react";
 import "./App.css";
+
+const Avatar = lazy(() => import("./Avatar"));
+const LiveKitRoom = lazy(() =>
+  import("@livekit/components-react").then(({ LiveKitRoom: Component }) => ({
+    default: Component,
+  })),
+);
+const RoomAudioRenderer = lazy(() =>
+  import("@livekit/components-react").then(({ RoomAudioRenderer: Component }) => ({
+    default: Component,
+  })),
+);
+const Transcript = lazy(() => import("./Transcript"));
+
+function AvatarLoading({ error = false }) {
+  return (
+    <section className="avatar-card" aria-label="Avatar" aria-busy={!error}>
+      <div className="avatar-card-header">
+        <span className="avatar-name">Assistant</span>
+      </div>
+      <div className="avatar-stage">
+        <div className="avatar-ring avatar-ring-outer" aria-hidden="true" />
+        <div className="avatar-ring avatar-ring-inner" aria-hidden="true" />
+        <p
+          className={`avatar-overlay-message${error ? " avatar-overlay-error" : ""}`}
+          role={error ? "alert" : "status"}
+        >
+          {error ? "The avatar could not be loaded." : "Loading avatar..."}
+        </p>
+      </div>
+    </section>
+  );
+}
+
+class AvatarErrorBoundary extends Component {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return <AvatarLoading error />;
+    }
+
+    return this.props.children;
+  }
+}
+
+function SessionLoading({ error = false }) {
+  return (
+    <div className="session-loading" role={error ? "alert" : "status"}>
+      {error
+        ? "The voice session could not be loaded. End the session and try again."
+        : "Loading voice session..."}
+    </div>
+  );
+}
+
+class SessionErrorBoundary extends Component {
+  state = { hasError: false };
+
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return <SessionLoading error />;
+    }
+
+    return this.props.children;
+  }
+}
 
 function App() {
   const [session, setSession] = useState(null);
@@ -84,22 +156,31 @@ function App() {
           {error && <p className="start-screen-error">{error}</p>}
         </main>
       ) : (
-        <LiveKitRoom
-          serverUrl={session.serverUrl}
-          token={session.participantToken}
-          connect={true}
-          audio={true}
-          video={false}
-          onDisconnected={() => setSession(null)}
-          className="session-room"
-        >
-          <RoomAudioRenderer />
-
-          <main className="session-layout">
-            <Avatar />
-            <Transcript />
-          </main>
-        </LiveKitRoom>
+        <SessionErrorBoundary>
+          <Suspense fallback={<SessionLoading />}>
+            <LiveKitRoom
+              serverUrl={session.serverUrl}
+              token={session.participantToken}
+              connect={true}
+              audio={true}
+              video={false}
+              onDisconnected={() => setSession(null)}
+              className="session-room"
+            >
+              <Suspense fallback={<SessionLoading />}>
+                <RoomAudioRenderer />
+                <main className="session-layout">
+                  <AvatarErrorBoundary>
+                    <Suspense fallback={<AvatarLoading />}>
+                      <Avatar />
+                    </Suspense>
+                  </AvatarErrorBoundary>
+                  <Transcript />
+                </main>
+              </Suspense>
+            </LiveKitRoom>
+          </Suspense>
+        </SessionErrorBoundary>
       )}
     </div>
   );
